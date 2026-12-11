@@ -208,6 +208,10 @@ const server = http.createServer(async (req, res) => {
     if (isEdits && prompt.indexOf("MOCKBADARRAY") !== -1 && arrayCount > 0) {
       return send(res, 400, { error: { message: "mock: unsupported image[] field, use repeated image field" } });
     }
+    // MOCKNOGROUP 模拟「中转分组没开通该模型」
+    if (prompt.indexOf("MOCKNOGROUP") !== -1) {
+      return send(res, 404, { error: { message: 'Model "' + String(body.model || "") + '" is not supported by any configured account in this group', type: "invalid_request_error", code: "model_not_found" } });
+    }
     if (prompt.indexOf("MOCK401") !== -1) return send(res, 401, { error: { message: "Incorrect API key provided: sk-mock", type: "invalid_request_error" } });
     if (prompt.indexOf("MOCK429") !== -1) return send(res, 429, { error: { message: "Rate limit reached for images per min", type: "rate_limit_error" } });
     if (prompt.indexOf("MOCK500") !== -1) return send(res, 500, { error: { message: "The server had an error while processing your request", type: "server_error" } });

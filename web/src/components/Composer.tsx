@@ -178,7 +178,15 @@ export default function Composer(props: {
     setLoadingModels(true);
     try {
       const res = await api.models(props.provider.id);
-      setModels(res.models.map((m) => m.id));
+      const ids = res.models.map((m) => m.id);
+      setModels(ids);
+      if (model && ids.length && ids.indexOf(model) === -1) {
+        const others = ids.filter((id) => /image/i.test(id)).slice(0, 6);
+        setAdvancedError(
+          "站点模型列表里没有“" + model + "”，当前账号 / 分组可能没开通它" +
+            (others.length ? "；可用：" + others.join("、") : "")
+        );
+      }
     } catch (e) {
       setAdvancedError(e instanceof Error ? e.message : "拉取模型失败");
     } finally {

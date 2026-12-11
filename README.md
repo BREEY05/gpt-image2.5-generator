@@ -130,7 +130,7 @@
 
 添加 Provider：Base URL 填 http://127.0.0.1:9911/v1，Key 随便填 sk-demo，模型填 gpt-image-2.5-flare。
 
-假服务内置错误开关：提示词里包含 MOCK401 / MOCK429 / MOCK500 会返回对应错误，用来验证错误提示；EXPECTGIF / EXPECTSVG / EXPECTCOMPLEXITY / EXPECTMARKUP 用来校验新参数确实发到了上游，MOCKNOFMT 模拟「中转忽略格式、永远返回 PNG」。
+假服务内置错误开关：提示词里包含 MOCK401 / MOCK429 / MOCK500 会返回对应错误，用来验证错误提示；EXPECTGIF / EXPECTSVG / EXPECTCOMPLEXITY / EXPECTMARKUP 用来校验新参数确实发到了上游，MOCKNOFMT 模拟「中转忽略格式、永远返回 PNG」，MOCKNOGROUP 模拟「中转分组没开通该模型」（返回 404，验证提示会指出是分组权限而不是 Base URL / 拼写）。
 
 ---
 
@@ -182,6 +182,7 @@ GIF / SVG 的官方限制：GIF 不支持 streaming / partial_images / mask / ou
 | 401 Incorrect API key | Key 不完整 / 已吊销 / 账号不对 |
 | 403 | Key 未授权访问该模型，或组织受限 |
 | 404 model not found | 模型名错，或 Base URL 少了 /v1 |
+| is not supported by any configured account | 中转站没给你所在的分组开通这个模型：到中转后台把模型加进分组，或换同系列的其它模型（点「拉取」看该站点实际提供的模型） |
 | 400 invalid size / quality | 模型不支持该尺寸或画质档位 |
 | 429 | 限流或额度不足；降并发、等一会、换 Key |
 | 网络不可达 / 超时 | 本机到该域名不通。需要代理时：PowerShell 里设置 $env:HTTPS_PROXY 和 $env:NODE_USE_ENV_PROXY=1 后再 pnpm start |

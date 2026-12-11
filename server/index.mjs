@@ -11,7 +11,7 @@ import {
 } from "./db.mjs";
 import { getQuota } from "./quota.mjs";
 import { PRESET_MODELS, SIZE_PRESETS } from "./models.mjs";
-import { normalizeBaseUrl, probeModels, runTest, generateImages, editImages, ApiError } from "./openai.mjs";
+import { normalizeBaseUrl, probeModels, runTest, generateImages, editImages, ApiError, isModelUnavailable, modelUnavailableHint, suggestImageModels } from "./openai.mjs";
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -387,6 +387,12 @@ async function handleGenerate(req, res, stream) {
     return finish(200, { generation: record });
   } catch (e) {
     const err = e instanceof ApiError ? e : new ApiError(e && e.message ? e.message : String(e));
+    let errorHint = err.hint || "";
+    if (isModelUnavailable(err.message)) {
+      errorHint = modelUnavailableHint(fields.model);
+      const others = await suggestImageModels(provider, apiKey, fields.model);
+      if (others.length) errorHint += " 该站点当前可用的图像模型：" + others.join("、") + "。";
+    }
     const record = {
       id: crypto.randomUUID(),
       providerId: row.id,
@@ -397,7 +403,7 @@ async function handleGenerate(req, res, stream) {
       files: [],
       status: "error",
       error: err.message,
-      errorHint: err.hint || "",
+      errorHint: errorHint,
       latencyMs: Date.now() - started,
       usage: null,
       tokens: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
@@ -407,7 +413,7 @@ async function handleGenerate(req, res, stream) {
     };
     insertGeneration(record);
     return finish(err.status || 502, {
-      error: { message: err.message, hint: err.hint },
+      error: { message: err.message, hint: errorHint },
       generation: record
     });
   }

@@ -96,6 +96,36 @@ export function authHeaders(provider, apiKey) {
   return headers;
 }
 
+// 中转站常见的「模型没为当前账号/分组开通」响应，和 Base URL / 拼写无关。
+const MODEL_UNAVAILABLE = /not supported by any configured account|no available channel|no available channels|无可用渠道|当前分组|分组下没有|model_not_found|model_not_available|does not exist|不存在该模型|模型不存在/i;
+
+export function isModelUnavailable(message) {
+  return MODEL_UNAVAILABLE.test(String(message || ""));
+}
+
+export function modelUnavailableHint(model) {
+  const name = model ? "“" + model + "”" : "这个模型";
+  return "中转站没有给当前账号 / 分组开通" + name + "（不是 Base URL 或拼写问题）：换同系列的其它模型，或到中转后台把这个模型加进你所在的分组；点模型输入框旁的「拉取」可以看该站点实际提供的模型。";
+}
+
+export async function suggestImageModels(provider, apiKey, wanted) {
+  try {
+    const res = await fetch(normalizeBaseUrl(provider.baseUrl) + "/models", {
+      method: "GET",
+      headers: authHeaders(provider, apiKey),
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!res.ok) return [];
+    const payload = await res.json().catch(function () { return null; });
+    const ids = (payload && Array.isArray(payload.data) ? payload.data : [])
+      .map(function (item) { return String((item && (item.id || item.name)) || ""); })
+      .filter(function (id) { return id && /image/i.test(id); });
+    return Array.from(new Set(ids.filter(function (id) { return id !== wanted; }))).slice(0, 6);
+  } catch (e) {
+    return [];
+  }
+}
+
 export function hintFor(status) {
   if (status === 400) return "参数不合法：该模型可能不支持这个尺寸 / 画质 / 格式";
   if (status === 401) return "Key 无效或已过期：检查是否粘贴完整、是否被吊销";

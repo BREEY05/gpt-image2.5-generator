@@ -380,6 +380,16 @@ async function main() {
   assert(!!nofmtGen && nofmtGen.outputFormatActual === "png", "记录真实输出格式", nofmtGen && nofmtGen.outputFormatActual);
   assert(!!nofmtGen && typeof nofmtGen.formatNote === "string" && nofmtGen.formatNote.length > 0, "格式不符时给出提示", nofmtGen && nofmtGen.formatNote);
 
+  r = await req("/api/generate", {
+    method: "POST",
+    body: JSON.stringify({ providerId: providerId, prompt: "MOCKNOGROUP model not in group", mode: "generate", params: p26 })
+  });
+  const noGroupGen = (r.json && r.json.generation) || null;
+  const noGroupHint = (r.json && r.json.error && r.json.error.hint) || "";
+  assert(r.status === 404 && !!noGroupGen && noGroupGen.status === "error", "模型未开通时记录失败状态", r.json && r.json.error);
+  assert(noGroupHint.indexOf("分组") !== -1 && noGroupHint.indexOf("可用") !== -1, "模型未开通时提示分组与可用模型", noGroupHint);
+  assert(!!noGroupGen && noGroupGen.errorHint === noGroupHint, "历史记录保留模型未开通提示", noGroupGen && noGroupGen.errorHint);
+
   async function collectProgress(prompt, mode, extra) {
     const res = await fetch(APP + "/api/generate", {
       method: "POST",
