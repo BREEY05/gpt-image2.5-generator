@@ -115,6 +115,11 @@ export type AppState = {
   version: string;
 };
 
+export type GenerationProgress =
+  | { type: "stage"; stage: "queued" | "saving" }
+  | { type: "stage"; stage: "upstream"; attempt: number }
+  | { type: "preview"; src: string };
+
 export type GeneratePayload = {
   providerId: string;
   prompt: string;

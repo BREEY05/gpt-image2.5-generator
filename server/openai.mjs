@@ -125,6 +125,13 @@ function toApiError(res, text, payload, url) {
   return new ApiError(message, { status: res.status, hint: hint, retryable: retryable, payload: payload });
 }
 
+function timeoutError(ms) {
+  return new ApiError("请求超时（" + Math.round(ms / 1000) + " 秒）", {
+    hint: "上游未在时限内返回结果。可降低尺寸或画质，或稍后重试。",
+    retryable: false
+  });
+}
+
 export async function request(url, init, timeoutMs) {
   const ms = timeoutMs || IMAGE_TIMEOUT;
   let res;
@@ -133,10 +140,7 @@ export async function request(url, init, timeoutMs) {
   } catch (e) {
     const name = e && e.name ? e.name : "";
     if (name === "TimeoutError" || name === "AbortError") {
-      throw new ApiError("请求超时（" + Math.round(ms / 1000) + " 秒）", {
-        hint: "高画质 / 大尺寸出图更慢：可降低 quality 或尺寸；若中转本身不可用，换一个 Base URL",
-        retryable: false
-      });
+      throw timeoutError(ms);
     }
     throw new ApiError("网络不可达：" + (e && e.message ? e.message : String(e)), {
       hint: "检查 Base URL 是否正确、本机能否访问该域名（代理 / 网络），或换第三方中转",
@@ -204,22 +208,70 @@ export async function runTest(provider, apiKey, deep) {
   }
 }
 
-export async function generateImages(provider, apiKey, body, timeoutMs) {
+async function readImageResponse(res, timeoutMs, onPreview) {
+  try {
+    if (res.ok && /^text\/event-stream\b/i.test(res.headers.get("content-type") || "")) {
+      const data = [];
+      let usage = null;
+      let created = null;
+      let pending = "";
+      function consume(block) {
+        const text = block.split(/\r?\n/).filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!text || text === "[DONE]") return;
+        let event;
+        try { event = JSON.parse(text); } catch {
+          throw new ApiError("上游返回了无法读取的图片流事件");
+        }
+        if (event.error || event.type === "error") {
+          throw new ApiError(event.error?.message || event.message || "上游图片流中断");
+        }
+        if (!/^image_(?:generation|edit)\.(?:completed|partial_image)$/.test(event.type) || !event.b64_json) return;
+        if (event.type.endsWith(".completed")) {
+          data.push({ b64_json: event.b64_json });
+          usage = event.usage || usage;
+          created = event.created_at || created;
+        } else if (onPreview) {
+          const format = ["jpeg", "webp"].includes(event.output_format) ? event.output_format : "png";
+          onPreview({ src: "data:image/" + format + ";base64," + event.b64_json });
+        }
+      }
+      for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
+        pending += chunk;
+        let boundary;
+        while ((boundary = /\r?\n\r?\n/.exec(pending))) {
+          consume(pending.slice(0, boundary.index));
+          pending = pending.slice(boundary.index + boundary[0].length);
+        }
+      }
+      if (pending.trim()) consume(pending);
+      if (!data.length) throw new ApiError("上游图片流结束，未收到最终图片");
+      return { res, text: "", payload: { data, usage, created } };
+    }
+    const text = await res.text();
+    let payload = null;
+    try { payload = JSON.parse(text); } catch (e) {}
+    return { res, text, payload };
+  } catch (e) {
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw timeoutError(timeoutMs || IMAGE_TIMEOUT);
+    throw e;
+  }
+}
+
+export async function generateImages(provider, apiKey, body, timeoutMs, onPreview) {
   const url = normalizeBaseUrl(provider.baseUrl) + "/images/generations";
   const res = await request(
     url,
     { method: "POST", headers: authHeaders(provider, apiKey), body: JSON.stringify(body) },
     timeoutMs || IMAGE_TIMEOUT
   );
-  const text = await res.text();
-  let payload = null;
-  try { payload = JSON.parse(text); } catch (e) {}
+  const { text, payload } = await readImageResponse(res, timeoutMs, onPreview);
   if (!res.ok) throw toApiError(res, text, payload, url);
   if (!payload) throw notJsonError(text, url);
   return collectImages(payload);
 }
 
-export async function editImages(provider, apiKey, fields, images, maskBuf, maskMime, markupBuf, markupMime, timeoutMs) {
+export async function editImages(provider, apiKey, fields, images, maskBuf, maskMime, markupBuf, markupMime, timeoutMs, onPreview) {
   const url = normalizeBaseUrl(provider.baseUrl) + "/images/edits";
   const list = Array.isArray(images) ? images : [];
   if (!list.length) throw new ApiError("编辑模式需要至少一张参考图");
@@ -248,10 +300,7 @@ export async function editImages(provider, apiKey, fields, images, maskBuf, mask
   delete headers["Content-Type"];
   const send = async function (fieldName) {
     const res = await request(url, { method: "POST", headers: headers, body: build(fieldName) }, timeoutMs || IMAGE_TIMEOUT);
-    const text = await res.text();
-    let payload = null;
-    try { payload = JSON.parse(text); } catch (e) {}
-    return { res: res, text: text, payload: payload };
+    return readImageResponse(res, timeoutMs, onPreview);
   };
 
   // 单图沿用 image 字段（兼容全部中转）；多图按 OpenAI 官方 SDK 的数组编码用 image[]。

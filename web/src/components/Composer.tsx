@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, ImagePlus, Sparkles, Trash2, Wand2, Zap } from "lucide-react";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronUp, ImagePlus, SlidersHorizontal, Sparkles, Trash2, Wand2, X, Zap } from "lucide-react";
 import { api } from "../api";
 import type { Caps, GeneratePayload, Params, Provider } from "../types";
 import { capsForModel, formatMs } from "../types";
@@ -55,6 +55,10 @@ const FORMAT_LABELS: Record<string, string> = {
 };
 
 const MAX_IMAGES = 16;
+const MAX_REFERENCE_BYTES = 20 * 1024 * 1024;
+const SAFE_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+
+export type ComposerHandle = { reference: (url: string) => void };
 
 function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -72,7 +76,8 @@ export default function Composer(props: {
   busy: boolean;
   elapsed: number;
   testInfo?: TestInfo;
-  onGenerate: (payload: Omit<GeneratePayload, "providerId">) => void;
+  onGenerate: (payload: Omit<GeneratePayload, "providerId">) => Promise<boolean>;
+  composerRef: React.RefObject<ComposerHandle | null>;
 }) {
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<"generate" | "edit">("generate");
@@ -94,11 +99,36 @@ export default function Composer(props: {
   const [frameCount, setFrameCount] = useState(9);
   const [frameDuration, setFrameDuration] = useState(200);
   const [dragging, setDragging] = useState(false);
+  const [pendingReferences, setPendingReferences] = useState(0);
+  const [showSettings, setShowSettings] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const imageInput = useRef<HTMLInputElement | null>(null);
   const maskInput = useRef<HTMLInputElement | null>(null);
   const markupInput = useRef<HTMLInputElement | null>(null);
+
+  async function addReferenceUrl(url: string) {
+    try {
+      const parsed = new URL(url, window.location.origin);
+      if (parsed.origin !== window.location.origin || !parsed.pathname.startsWith("/files/") || parsed.username || parsed.password) throw new Error("只支持本地历史记录中的图片引用（/files/）");
+      setPendingReferences((count) => count + 1);
+      const response = await fetch(parsed.href, { credentials: "same-origin" });
+      if (!response.ok) throw new Error("无法读取这张历史图片（HTTP " + response.status + "）");
+      const blob = await response.blob();
+      const type = (blob.type || response.headers.get("content-type") || "").split(";")[0].toLowerCase();
+      if (SAFE_IMAGE_TYPES.indexOf(type) === -1) throw new Error("不支持此图片格式，请使用 PNG、JPEG 或 WebP");
+      if (!blob.size || blob.size > MAX_REFERENCE_BYTES) throw new Error("图片为空或超过 20 MB，无法添加为参考图");
+      const file = new File([blob], "history-reference", { type });
+      await addImages([file]);
+    } catch (error) {
+      setAdvancedError(error instanceof Error ? error.message : "无法添加这张参考图");
+    } finally {
+      setPendingReferences((count) => Math.max(0, count - 1));
+    }
+  }
+
+  useImperativeHandle(props.composerRef, () => ({ reference: (url: string) => { void addReferenceUrl(url); } }), []);
 
   const caps = useMemo(() => capsForModel(props.presets, model), [props.presets, model]);
 
@@ -158,22 +188,34 @@ export default function Composer(props: {
 
   async function addImages(list: FileList | File[] | null | undefined) {
     if (!list) return;
-    const picked = Array.from(list).filter((file) => file.type.indexOf("image/") === 0);
-    if (!picked.length) {
-      setAdvancedError("请选择图片文件（PNG / JPEG / WebP）");
+    const files = Array.from(list);
+    const unsupported = files.find((file) => SAFE_IMAGE_TYPES.indexOf(file.type.toLowerCase()) === -1);
+    if (unsupported) {
+      setAdvancedError("不支持“" + unsupported.name + "”的格式，请使用 PNG、JPEG 或 WebP");
       return;
     }
+    const oversized = files.find((file) => file.size > MAX_REFERENCE_BYTES || file.size === 0);
+    if (oversized) {
+      setAdvancedError("“" + oversized.name + "”为空或超过 20 MB");
+      return;
+    }
+    const picked = files;
+    if (!picked.length) return;
     const room = MAX_IMAGES - images.length;
     if (room <= 0) {
       setAdvancedError("最多 " + MAX_IMAGES + " 张参考图，请先移除一些");
       return;
     }
+    setPendingReferences((count) => count + 1);
     try {
       const urls = await Promise.all(picked.slice(0, room).map(fileToDataUrl));
+      setMode("edit");
       setImages((prev) => prev.concat(urls).slice(0, MAX_IMAGES));
       setAdvancedError(picked.length > room ? "最多 " + MAX_IMAGES + " 张参考图，多余的已忽略" : null);
     } catch (e) {
       setAdvancedError("图片读取失败，请换一张试试");
+    } finally {
+      setPendingReferences((count) => Math.max(0, count - 1));
     }
   }
 
@@ -189,8 +231,8 @@ export default function Composer(props: {
     });
   }
 
-  function submit() {
-    if (!props.provider || !prompt.trim() || props.busy) return;
+  async function submit() {
+    if (!props.provider || !prompt.trim() || props.busy || submitting || pendingReferences > 0) return;
     let extra: Record<string, unknown> | undefined;
     if (advanced.trim()) {
       try {
@@ -231,53 +273,43 @@ export default function Composer(props: {
       ...(format === "gif" ? { frame_count: frameCount, frame_duration_ms: frameDuration } : {}),
       ...(extra ? { extra } : {})
     };
-    props.onGenerate({
-      prompt: prompt.trim(),
-      mode,
-      params,
-      images: mode === "edit" && images.length ? images : undefined,
-      mask: mode === "edit" && mask && !markup ? mask : undefined,
-      markup: mode === "edit" && markup && !mask ? markup : undefined
-    });
+    setSubmitting(true);
+    try {
+      const success = await props.onGenerate({
+        prompt: prompt.trim(),
+        mode,
+        params,
+        images: mode === "edit" && images.length ? images : undefined,
+        mask: mode === "edit" && mask && !markup ? mask : undefined,
+        markup: mode === "edit" && markup && !mask ? markup : undefined
+      });
+      if (success) {
+        setPrompt("");
+        setImages([]);
+        setMask(null);
+        setMarkup(null);
+      }
+    } catch (error) {
+      setAdvancedError(error instanceof Error ? error.message : "生成失败，请检查设置后重试");
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   const options = Array.from(new Set([...(props.presets || []).map((p) => p.id), ...models, model].filter(Boolean)));
   const oneShotFormat = format === "gif" || format === "svg";
   const effectiveMaxN = oneShotFormat ? 1 : caps.maxN;
   const effectiveN = oneShotFormat ? 1 : n;
-  const canGenerate = !!props.provider && !!prompt.trim() && !props.busy && (mode !== "edit" || images.length > 0);
+  const canGenerate = !!props.provider && !!prompt.trim() && !props.busy && !submitting && pendingReferences === 0 && (mode !== "edit" || images.length > 0);
 
   return (
-    <section className="flex w-[424px] shrink-0 flex-col border-r border-line bg-panel">
-      <div className="flex items-center gap-1 border-b border-line px-3 py-2">
-        <div className="flex rounded-lg border border-line2 bg-surface p-0.5">
-          <button
-            onClick={() => setMode("generate")}
-            className={cn(
-              "rounded-md px-2.5 py-1 text-[12px] transition",
-              mode === "generate" ? "bg-violet-500/20 text-accent" : "text-dim hover:text-soft"
-            )}
-          >
-            文生图
-          </button>
-          <button
-            onClick={() => setMode("edit")}
-            className={cn(
-              "rounded-md px-2.5 py-1 text-[12px] transition",
-              mode === "edit" ? "bg-violet-500/20 text-accent" : "text-dim hover:text-soft"
-            )}
-          >
-            编辑 / 参考图
-          </button>
-        </div>
-        <div className="ml-auto flex items-center gap-1.5 text-[11px] text-faint">
-          {props.testInfo && !props.testInfo.busy && props.testInfo.ok === false ? (
-            <span className="text-danger/80">连接异常</span>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3.5">
+    <section
+      onDragOver={(e) => { if (Array.from(e.dataTransfer.types).some((type) => type === "Files" || type === "application/x-studio-image")) { e.preventDefault(); setDragging(true); } }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
+      onDrop={(e) => { e.preventDefault(); setDragging(false); const custom = e.dataTransfer.getData("application/x-studio-image"); if (custom) void addReferenceUrl(custom); else if (e.dataTransfer.files.length) void addImages(e.dataTransfer.files); }}
+      className={cn("relative flex max-h-[46vh] min-h-0 w-full shrink-0 flex-col bg-app", dragging && "ring-2 ring-inset ring-violet-500/60")}
+    >
+      <div className="mx-auto min-h-0 w-full max-w-[768px] flex-1 space-y-2 overflow-y-auto px-3 pb-2 pt-3">
         <div>
           <TextArea
             value={prompt}
@@ -288,9 +320,9 @@ export default function Composer(props: {
                 submit();
               }
             }}
-            rows={6}
+            rows={3}
             placeholder="描述你想要的画面…… 例如：一只橘猫坐在窗台上看雨，柔和自然光，胶片质感，浅景深"
-            className="min-h-[132px]"
+            className="min-h-[76px]"
           />
           <div className="mt-1.5 flex items-center justify-between">
             <div className="flex flex-wrap gap-1">
@@ -455,222 +487,277 @@ export default function Composer(props: {
           </div>
         ) : null}
 
-        <Field label="模型" hint={caps.note || ""}>
-          <div className="flex gap-2">
-            <TextInput
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              list="composer-model-options"
-              placeholder="gpt-image-1"
-              className="font-mono text-[12px]"
-            />
-            <datalist id="composer-model-options">
-              {options.map((id) => (
-                <option key={id} value={id} />
-              ))}
-            </datalist>
-            <Button
-              size="sm"
-              variant="outline"
-              loading={loadingModels}
-              onClick={pullModels}
-              disabled={!props.provider}
-              className="shrink-0 whitespace-nowrap px-3"
-            >
-              拉取
-            </Button>
-          </div>
-        </Field>
 
-        <Field label="尺寸" hint={caps.customSize ? "可自定义 宽x高，16 的倍数" : "该模型使用固定尺寸"}>
-          <div className="flex flex-wrap gap-1.5">
-            {visibleSizes.map((s) => (
-              <button
-                key={s}
-                onClick={() => setSize(s)}
-                className={cn(
-                  "rounded-md border px-2 py-1 text-[11.5px] transition",
-                  size === s
-                    ? "border-violet-500/50 bg-violet-500/15 text-accent"
-                    : "border-line2 text-muted hover:border-line-strong hover:text-soft"
-                )}
-              >
-                {s}
-              </button>
-            ))}
-          </div>
-          {caps.customSize ? (
-            <div className="mt-2 flex items-center gap-2">
-              <TextInput
-                type="number"
-                value={width}
-                onChange={(e) => setSize(Math.max(16, Number(e.target.value) || 16) + "x" + height)}
-                className="h-8 w-[92px] text-[12px]"
-              />
-              <span className="text-faint">x</span>
-              <TextInput
-                type="number"
-                value={height}
-                onChange={(e) => setSize(width + "x" + Math.max(16, Number(e.target.value) || 16))}
-                className="h-8 w-[92px] text-[12px]"
-              />
-              <span className="shrink-0 text-[10.5px] text-faint">16 的倍数</span>
-            </div>
-          ) : null}
-        </Field>
-
-        <div className="grid grid-cols-2 gap-2.5">
-          <Field label="画质">
-            <Select value={quality} onChange={(e) => setQuality(e.target.value)}>
-              {caps.quality.map((q) => (
-                <option key={q} value={q}>
-                  {QUALITY_LABELS[q] || q}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="数量" hint={oneShotFormat ? "该格式只能 1 张" : "最多 " + caps.maxN}>
-            <Select value={String(n)} onChange={(e) => setN(Number(e.target.value))}>
-              {Array.from({ length: effectiveMaxN }, (_, i) => i + 1).map((v) => (
-                <option key={v} value={v}>
-                  {v} 张
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="格式" hint={format === "gif" ? "动图，仅 1 张" : format === "svg" ? "矢量，仅 1 张" : undefined}>
-            <Select value={format} onChange={(e) => setFormat(e.target.value)}>
-              {caps.formats.map((f) => (
-                <option key={f} value={f}>
-                  {FORMAT_LABELS[f] || f.toUpperCase()}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          {caps.complexity ? (
-            <Field label="复杂度" hint="规划算力，更慢更准">
-              <Select value={complexity} onChange={(e) => setComplexity(e.target.value)}>
-                {Object.keys(COMPLEXITY_LABELS).map((key) => (
-                  <option key={key} value={key}>
-                    {COMPLEXITY_LABELS[key]}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          ) : null}
-          <Field label="背景">
-            <Select
-              value={background}
-              onChange={(e) => setBackground(e.target.value)}
-              disabled={!caps.background || format === "jpeg" || oneShotFormat}
-            >
-              <option value="auto">自动</option>
-              <option value="opaque">不透明</option>
-              <option value="transparent">透明（PNG/WebP）</option>
-            </Select>
-          </Field>
-          {format === "jpeg" || format === "webp" ? (
-            <Field label="压缩质量" hint="0-100">
-              <TextInput
-                type="number"
-                min={0}
-                max={100}
-                value={compression}
-                onChange={(e) => setCompression(Math.max(0, Math.min(100, Number(e.target.value) || 90)))}
-                className="h-9"
-              />
-            </Field>
-          ) : null}
-          <Field label="内容审核" hint="大多留 auto">
-            <Select value={moderation} onChange={(e) => setModeration(e.target.value)}>
-              <option value="auto">auto</option>
-              <option value="low">low</option>
-            </Select>
-          </Field>
-        </div>
-
-        {format === "gif" ? (
-          <div className="space-y-2">
-            <div className="grid grid-cols-2 gap-2.5">
-              <Field label="GIF 帧数" hint="2–16">
-                <TextInput
-                  type="number"
-                  min={2}
-                  max={16}
-                  value={frameCount}
-                  onChange={(e) => setFrameCount(Math.max(2, Math.min(16, Number(e.target.value) || 9)))}
-                  className="h-9"
-                />
-              </Field>
-              <Field label="帧间隔" hint="毫秒，10 的倍数">
-                <TextInput
-                  type="number"
-                  min={10}
-                  step={10}
-                  value={frameDuration}
-                  onChange={(e) => setFrameDuration(Math.max(10, Math.min(655350, Number(e.target.value) || 200)))}
-                  className="h-9"
-                />
-              </Field>
-            </div>
-            <p className="rounded-lg border border-line bg-app px-2.5 py-2 text-[10.5px] leading-relaxed text-faint">
-              动图不支持遮罩与压缩质量；部分中转会忽略帧数与帧间隔，按默认 9 帧 / 200ms 输出。
-            </p>
-          </div>
-        ) : null}
-
-        {format === "svg" ? (
-          <p className="rounded-lg border border-line bg-app px-2.5 py-2 text-[10.5px] leading-relaxed text-faint">
-            SVG 只输出 1 张，不支持压缩与遮罩。部分中转尚未支持 SVG 时可能回退成 PNG，结果卡片会标注实际格式。
-          </p>
-        ) : null}
-
-        <div className="rounded-xl border border-line bg-app">
-          <button
-            onClick={() => setShowAdvanced((v) => !v)}
-            className="flex w-full items-center justify-between px-3 py-2 text-[11.5px] text-dim hover:text-soft"
-          >
-            <span>高级参数（合并进请求体，JSON）</span>
-            {showAdvanced ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-          </button>
-          {showAdvanced ? (
-            <div className="border-t border-line p-2">
-              <textarea
-                value={advanced}
-                onChange={(e) => setAdvanced(e.target.value)}
-                rows={4}
-                spellCheck={false}
-                placeholder='例如 {"input_fidelity":"high"}'
-                className="w-full resize-none rounded-lg border border-line2 bg-surface p-2 font-mono text-[11.5px] text-soft outline-none focus:border-violet-500/60"
-              />
-              <p className="mt-1 text-[10.5px] leading-relaxed text-faint">
-                中转的私有参数、input_fidelity、seed 之类都从这里透传，会覆盖同名参数。
-              </p>
-            </div>
-          ) : null}
-        </div>
-
-        {advancedError ? (
-          <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11.5px] text-danger">{advancedError}</div>
-        ) : null}
       </div>
 
-      <div className="border-t border-line bg-app p-3">
-        <div className="mb-2 flex items-center justify-between text-[11px]">
-          <span className="flex items-center gap-1.5 text-dim">
-            <StatusDot state={props.busy ? "busy" : props.provider ? (props.provider.lastTest && props.provider.lastTest.ok ? "ok" : "idle") : "error"} />
-            {props.provider ? props.provider.name : "未选择 Provider"}
-            <span className="text-faint">·</span>
-            <span className="font-mono text-[10.5px] text-faint">{model || "未设模型"}</span>
-          </span>
-          <span className="text-faint">{effectiveN} 张 · {size} · {(FORMAT_LABELS[format] || format).toUpperCase()}</span>
+      {showSettings ? (
+        <div className="absolute bottom-[56px] left-0 right-0 z-30 px-3">
+          <div className="mx-auto max-h-[54vh] w-full max-w-[768px] overflow-y-auto rounded-2xl border border-line-strong bg-elevated p-3 shadow-2xl shadow-black/60">
+            <div className="mb-2.5 flex items-center justify-between">
+              <span className="text-[11.5px] font-medium text-soft">生成参数</span>
+              <button type="button" onClick={() => setShowSettings(false)} className="rounded-md p-1 text-dim transition hover:bg-surface hover:text-soft" aria-label="关闭参数面板">
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-4">
+            <Field label="模型" hint={caps.note || ""}>
+              <div className="mb-2 flex flex-wrap gap-1.5" aria-label="GPT-Image-2.6 快选">
+                {(["flare", "sunburst"] as const).map((variant) => {
+                  const id = "gpt-image-2.6-" + variant;
+                  return <Button key={id} type="button" size="sm" variant={model === id ? "primary" : "outline"}
+                    aria-pressed={model === id} onClick={() => setModel(id)}>
+                    2.6 {variant === "flare" ? "Flare · 速度优先" : "Sunburst · 细节优先"}
+                  </Button>;
+                })}
+              </div>
+              <div className="flex gap-2">
+                <TextInput
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  list="composer-model-options"
+                  placeholder="gpt-image-1"
+                  className="font-mono text-[12px]"
+                />
+                <datalist id="composer-model-options">
+                  {options.map((id) => (
+                    <option key={id} value={id} />
+                  ))}
+                </datalist>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  loading={loadingModels}
+                  onClick={pullModels}
+                  disabled={!props.provider}
+                  className="shrink-0 whitespace-nowrap px-3"
+                >
+                  拉取
+                </Button>
+              </div>
+            </Field>
+
+            <Field label="尺寸" hint={caps.customSize ? "可自定义 宽x高，16 的倍数" : "该模型使用固定尺寸"}>
+              <div className="flex flex-wrap gap-1.5">
+                {visibleSizes.map((s) => (
+                  <button
+                    key={s}
+                    onClick={() => setSize(s)}
+                    className={cn(
+                      "rounded-md border px-2 py-1 text-[11.5px] transition",
+                      size === s
+                        ? "border-violet-500/50 bg-violet-500/15 text-accent"
+                        : "border-line2 text-muted hover:border-line-strong hover:text-soft"
+                    )}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+              {caps.customSize ? (
+                <div className="mt-2 flex items-center gap-2">
+                  <TextInput
+                    type="number"
+                    value={width}
+                    onChange={(e) => setSize(Math.max(16, Number(e.target.value) || 16) + "x" + height)}
+                    className="h-8 w-[92px] text-[12px]"
+                  />
+                  <span className="text-faint">x</span>
+                  <TextInput
+                    type="number"
+                    value={height}
+                    onChange={(e) => setSize(width + "x" + Math.max(16, Number(e.target.value) || 16))}
+                    className="h-8 w-[92px] text-[12px]"
+                  />
+                  <span className="shrink-0 text-[10.5px] text-faint">16 的倍数</span>
+                </div>
+              ) : null}
+            </Field>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <Field label="画质">
+                <Select value={quality} onChange={(e) => setQuality(e.target.value)}>
+                  {caps.quality.map((q) => (
+                    <option key={q} value={q}>
+                      {QUALITY_LABELS[q] || q}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="数量" hint={oneShotFormat ? "该格式只能 1 张" : "最多 " + caps.maxN}>
+                <Select value={String(n)} onChange={(e) => setN(Number(e.target.value))}>
+                  {Array.from({ length: effectiveMaxN }, (_, i) => i + 1).map((v) => (
+                    <option key={v} value={v}>
+                      {v} 张
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="格式" hint={format === "gif" ? "动图，仅 1 张" : format === "svg" ? "矢量，仅 1 张" : undefined}>
+                <Select value={format} onChange={(e) => setFormat(e.target.value)}>
+                  {caps.formats.map((f) => (
+                    <option key={f} value={f}>
+                      {FORMAT_LABELS[f] || f.toUpperCase()}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              {caps.complexity ? (
+                <Field label="复杂度" hint="规划算力，更慢更准">
+                  <Select value={complexity} onChange={(e) => setComplexity(e.target.value)}>
+                    {Object.keys(COMPLEXITY_LABELS).map((key) => (
+                      <option key={key} value={key}>
+                        {COMPLEXITY_LABELS[key]}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              ) : null}
+              <Field label="背景">
+                <Select
+                  value={background}
+                  onChange={(e) => setBackground(e.target.value)}
+                  disabled={!caps.background || format === "jpeg" || oneShotFormat}
+                >
+                  <option value="auto">自动</option>
+                  <option value="opaque">不透明</option>
+                  <option value="transparent">透明（PNG/WebP）</option>
+                </Select>
+              </Field>
+              {format === "jpeg" || format === "webp" ? (
+                <Field label="压缩质量" hint="0-100">
+                  <TextInput
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={compression}
+                    onChange={(e) => setCompression(Math.max(0, Math.min(100, Number(e.target.value) || 90)))}
+                    className="h-9"
+                  />
+                </Field>
+              ) : null}
+              <Field label="内容审核" hint="大多留 auto">
+                <Select value={moderation} onChange={(e) => setModeration(e.target.value)}>
+                  <option value="auto">auto</option>
+                  <option value="low">low</option>
+                </Select>
+              </Field>
+            </div>
+
+            {format === "gif" ? (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Field label="GIF 帧数" hint="2–16">
+                    <TextInput
+                      type="number"
+                      min={2}
+                      max={16}
+                      value={frameCount}
+                      onChange={(e) => setFrameCount(Math.max(2, Math.min(16, Number(e.target.value) || 9)))}
+                      className="h-9"
+                    />
+                  </Field>
+                  <Field label="帧间隔" hint="毫秒，10 的倍数">
+                    <TextInput
+                      type="number"
+                      min={10}
+                      step={10}
+                      value={frameDuration}
+                      onChange={(e) => setFrameDuration(Math.max(10, Math.min(655350, Number(e.target.value) || 200)))}
+                      className="h-9"
+                    />
+                  </Field>
+                </div>
+                <p className="rounded-lg border border-line bg-app px-2.5 py-2 text-[10.5px] leading-relaxed text-faint">
+                  动图不支持遮罩与压缩质量；部分中转会忽略帧数与帧间隔，按默认 9 帧 / 200ms 输出。
+                </p>
+              </div>
+            ) : null}
+
+            {format === "svg" ? (
+              <p className="rounded-lg border border-line bg-app px-2.5 py-2 text-[10.5px] leading-relaxed text-faint">
+                SVG 只输出 1 张，不支持压缩与遮罩。部分中转尚未支持 SVG 时可能回退成 PNG，结果卡片会标注实际格式。
+              </p>
+            ) : null}
+
+            <div className="rounded-xl border border-line bg-app">
+              <button
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="flex w-full items-center justify-between px-3 py-2 text-[11.5px] text-dim hover:text-soft"
+              >
+                <span>高级参数（合并进请求体，JSON）</span>
+                {showAdvanced ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </button>
+              {showAdvanced ? (
+                <div className="border-t border-line p-2">
+                  <textarea
+                    value={advanced}
+                    onChange={(e) => setAdvanced(e.target.value)}
+                    rows={4}
+                    spellCheck={false}
+                    placeholder='例如 {"input_fidelity":"high"}'
+                    className="w-full resize-none rounded-lg border border-line2 bg-surface p-2 font-mono text-[11.5px] text-soft outline-none focus:border-violet-500/60"
+                  />
+                  <p className="mt-1 text-[10.5px] leading-relaxed text-faint">
+                    中转的私有参数、input_fidelity、seed 之类都从这里透传，会覆盖同名参数。
+                  </p>
+                </div>
+              ) : null}
+            </div>
+
+            </div>
+            {advancedError ? (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11.5px] text-danger">{advancedError}</div>
+            ) : null}
+          </div>
         </div>
-        <Button
-          variant="primary"
-          className="h-10 w-full text-[13px]"
-          disabled={!canGenerate}
-          onClick={submit}
-        >
+      ) : null}
+
+      <div className="shrink-0 border-t border-line bg-panel/60 px-3 py-2">
+        <div className="mx-auto flex w-full max-w-[768px] items-center gap-1.5">
+          <div className="flex shrink-0 rounded-lg border border-line2 bg-surface p-0.5">
+            <button
+              type="button"
+              onClick={() => setMode("generate")}
+              className={cn(
+                "rounded-md px-2.5 py-1 text-[11.5px] transition",
+                mode === "generate" ? "bg-violet-500/20 text-accent" : "text-dim hover:text-soft"
+              )}
+            >
+              文生图
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("edit")}
+              className={cn(
+                "rounded-md px-2.5 py-1 text-[11.5px] transition",
+                mode === "edit" ? "bg-violet-500/20 text-accent" : "text-dim hover:text-soft"
+              )}
+            >
+              编辑 / 参考图
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowSettings((v) => !v)}
+            className={cn(
+              "flex min-w-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition",
+              showSettings ? "border-violet-500/50 bg-violet-500/10 text-accent" : "border-line2 text-dim hover:border-line-strong hover:text-soft"
+            )}
+          >
+            <SlidersHorizontal className="h-3 w-3 shrink-0" />
+            <span className="truncate">
+              {model || "未设模型"} · {size} · {(FORMAT_LABELS[format] || format).toUpperCase()} · {effectiveN} 张
+            </span>
+          </button>
+          {props.testInfo && !props.testInfo.busy && props.testInfo.ok === false ? (
+            <span className="hidden shrink-0 text-[10.5px] text-danger/80 sm:block">连接异常</span>
+          ) : null}
+          <button
+            type="button"
+            onClick={submit}
+            disabled={!canGenerate}
+            className="ml-auto flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-violet-500 px-3.5 text-[12.5px] font-medium text-white shadow-[0_8px_20px_-10px_rgba(139,92,246,0.95)] transition hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-40"
+          >
           {props.busy ? (
             <>
               <Zap className="h-4 w-4 animate-pulse" />
@@ -682,7 +769,8 @@ export default function Composer(props: {
               {mode === "edit" ? "开始编辑" : "生成图片"}
             </>
           )}
-        </Button>
+          </button>
+        </div>
       </div>
     </section>
   );

@@ -250,11 +250,20 @@ const server = http.createServer(async (req, res) => {
       else buf = makePng(dims.w, dims.h, base + i * 7919);
       data.push({ b64_json: buf.toString("base64") });
     }
-    return send(res, 200, {
-      created: Math.floor(Date.now() / 1000),
-      data: data,
-      usage: { input_tokens: 24, output_tokens: 1024 * count, total_tokens: 1024 * count + 24 }
-    });
+    const usage = { input_tokens: 24, output_tokens: 1024 * count, total_tokens: 1024 * count + 24 };
+    if (String(body.stream) === "true" && !prompt.includes("MOCKJSONSTREAM")) {
+      const prefix = isEdits ? "image_edit" : "image_generation";
+      const event = (type, fields) => "data: " + JSON.stringify({ type, ...fields }) + "\r\n\r\n";
+      const preview = event(prefix + ".partial_image", { ...data[0], output_format: "png", partial_image_index: 0 });
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(preview.slice(0, 20));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      res.write(preview.slice(20));
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      if (prompt.includes("MOCKSTREAMERROR")) return res.end(event("error", { error: { message: "mock: image stream failed" } }));
+      return res.end(event(prefix + ".completed", { ...data[0], usage }) + "data: [DONE]\r\n\r\n");
+    }
+    return send(res, 200, { created: Math.floor(Date.now() / 1000), data, usage });
   }
 
   if (req.method === "GET" && url.pathname === "/website") return sendHtml(res, 200, HTML_HOME);

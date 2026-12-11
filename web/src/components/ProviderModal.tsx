@@ -175,6 +175,15 @@ export default function ProviderModal(props: {
         </Field>
 
         <Field label="默认模型" hint="可手填，模型名以你的账号/中转实际支持为准">
+          <div className="mb-2 flex flex-wrap gap-1.5" aria-label="GPT-Image-2.6 快选">
+            {(["flare", "sunburst"] as const).map((variant) => {
+              const id = "gpt-image-2.6-" + variant;
+              return <Button key={id} type="button" size="sm" variant={model === id ? "primary" : "outline"}
+                aria-pressed={model === id} onClick={() => setModel(id)}>
+                2.6 {variant === "flare" ? "Flare · 速度优先" : "Sunburst · 细节优先"}
+              </Button>;
+            })}
+          </div>
           <div className="relative">
             <Server className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
             <TextInput

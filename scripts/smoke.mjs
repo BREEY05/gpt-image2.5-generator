@@ -380,6 +380,26 @@ async function main() {
   assert(!!nofmtGen && nofmtGen.outputFormatActual === "png", "记录真实输出格式", nofmtGen && nofmtGen.outputFormatActual);
   assert(!!nofmtGen && typeof nofmtGen.formatNote === "string" && nofmtGen.formatNote.length > 0, "格式不符时给出提示", nofmtGen && nofmtGen.formatNote);
 
+  async function collectProgress(prompt, mode, extra) {
+    const res = await fetch(APP + "/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
+      body: JSON.stringify({ providerId, prompt, mode, images: mode === "edit" ? [tiny] : undefined, params: { ...p26, extra } })
+    });
+    return (await res.text()).trim().split("\n").map((line) => JSON.parse(line));
+  }
+  for (const mode of ["generate", "edit"]) {
+    const events = await collectProgress("mock streaming " + mode, mode, { stream: true, partial_images: 2 });
+    const order = events.map((event) => event.stage || event.type).join(",");
+    assert(order === "queued,upstream,preview,saving,result" && events[2].src.startsWith("data:image/png;base64,"), mode + " 流式阶段与预览按顺序到达", order);
+    const result = events.at(-1);
+    assert(result.status === 200 && result.generation?.files.length === 1 && result.generation?.tokens.totalTokens === 1048, mode + " 只保存最终图片并记录用量");
+  }
+  const jsonStream = await collectProgress("MOCKJSONSTREAM relay response", "generate", { stream: true });
+  assert(jsonStream.at(-1)?.status === 200 && !jsonStream.some((event) => event.type === "preview"), "中转返回普通 JSON 时仍能完成");
+  const brokenStream = await collectProgress("MOCKSTREAMERROR downstream error", "generate", { stream: true });
+  assert(brokenStream.at(-1)?.generation?.status === "error" && brokenStream.at(-1).generation.files.length === 0, "预览后的上游错误写入历史，无最终图片");
+
   const longPrompt = "很长的提示词：" + "雪山、湖泊与极光的电影感画面，".repeat(20);
   r = await req("/api/generate", { method: "POST", body: JSON.stringify({ providerId: providerId, prompt: longPrompt, mode: "generate", params: p26 }) });
   const longId = r.json && r.json.generation && r.json.generation.id;

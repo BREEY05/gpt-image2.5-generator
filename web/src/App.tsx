@@ -4,11 +4,11 @@ import { api, ApiError } from "./api";
 import { applyTheme, loadTheme, resolveTheme, saveTheme } from "./theme";
 import type { ThemeMode } from "./theme";
 import { capsForModel } from "./types";
-import type { AppState, Generation, GeneratePayload, Provider, Quota, UsageSummary } from "./types";
+import type { AppState, Generation, GeneratePayload, GenerationProgress, Provider, Quota, UsageSummary } from "./types";
 import { Button, IconButton, StatusDot, Toast } from "./ui";
 import type { ToastState } from "./ui";
 import ProviderRail from "./components/ProviderRail";
-import Composer from "./components/Composer";
+import Composer, { type ComposerHandle } from "./components/Composer";
 import Results from "./components/Results";
 import HistoryRail from "./components/HistoryRail";
 import ProviderModal from "./components/ProviderModal";
@@ -25,6 +25,8 @@ export default function App() {
   const [current, setCurrent] = useState<Generation | null>(null);
   const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [stage, setStage] = useState<Extract<GenerationProgress, { type: "stage" }> | null>(null);
+  const [preview, setPreview] = useState("");
   const [toast, setToast] = useState<ToastState>(null);
   const [providerModal, setProviderModal] = useState<{ open: boolean; provider: Provider | null }>({ open: false, provider: null });
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -33,6 +35,9 @@ export default function App() {
   const [quota, setQuota] = useState<Quota | null>(null);
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [usage, setUsage] = useState<UsageSummary | null>(null);
+  const composerRef = useRef<ComposerHandle | null>(null);
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const [pendingPrompt, setPendingPrompt] = useState("");
   const startedRef = useRef(0);
 
   const provider = useMemo(
@@ -117,20 +122,36 @@ export default function App() {
 
   const handleGenerate = useCallback(
     async (payload: Omit<GeneratePayload, "providerId">) => {
-      if (!provider) return;
+      if (!provider) return false;
+      setPendingPrompt(payload.prompt);
+      setFocusId(null);
+      setStage(null);
+      setPreview("");
       setBusy(true);
       try {
-        const res = await api.generate(Object.assign({}, payload, { providerId: provider.id }));
-        setCurrent(res.generation);
-        api.generations(40).then((h) => setHistory(h.generations)).catch(() => {});
+        const generation = await api.generate({ ...payload, providerId: provider.id }, (event) => {
+          if (event.type === "stage") setStage(event);
+          else if (event.type === "preview") setPreview(event.src);
+        });
+        setCurrent(generation);
+        setHistory((prev) => [generation, ...prev.filter((item) => item.id !== generation.id)].slice(0, 40));
         loadUsage(provider.id, true, false);
+        setPendingPrompt("");
+        return true;
       } catch (e) {
         const err = e instanceof ApiError ? e : new ApiError(e instanceof Error ? e.message : String(e), "", 0);
+        if (err.generation) {
+          setCurrent(err.generation);
+          setPendingPrompt("");
+        }
         setToast({ kind: "error", message: err.message, hint: err.hint, id: Date.now() });
         api.generations(40).then((h) => setHistory(h.generations)).catch(() => {});
         loadUsage(provider.id, false);
+        return false;
       } finally {
+        setPendingPrompt("");
         setBusy(false);
+        setPreview("");
       }
     },
     [provider, loadUsage]
@@ -269,21 +290,30 @@ export default function App() {
           }}
         />
 
-        <Composer
-          provider={provider}
-          presets={state.presets}
-          sizePresets={state.sizePresets}
-          busy={busy}
-          elapsed={elapsed}
-          testInfo={provider ? testInfo[provider.id] : undefined}
-          onGenerate={handleGenerate}
-        />
+        <main className="flex min-h-0 min-w-0 flex-1">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            <Results generations={history} focusId={focusId} pendingPrompt={pendingPrompt}
+              progress={busy ? { stage, preview, elapsed } : null}
+              onReference={(url) => composerRef.current?.reference(url)} />
+            <Composer
+              composerRef={composerRef}
+              provider={provider}
+              presets={state.presets}
+              sizePresets={state.sizePresets}
+              busy={busy}
+              elapsed={elapsed}
+              testInfo={provider ? testInfo[provider.id] : undefined}
+              onGenerate={handleGenerate}
+            />
 
-        <main className="flex min-w-0 flex-1">
-          <Results generation={current} />
+              </div>
           <HistoryRail
             generations={history}
-            onOpen={(gen) => setCurrent(gen)}
+            onOpen={(gen) => {
+              setCurrent(gen);
+              setFocusId(gen.id);
+              document.getElementById("message-" + gen.id)?.scrollIntoView({ block: "start" });
+            }}
             onDelete={handleDeleteGeneration}
             onReveal={() => {
               api.reveal().catch(() => setToast({ kind: "error", message: "无法打开目录", id: Date.now() }));

@@ -1,13 +1,15 @@
-import type { AppState, Generation, GeneratePayload, Provider, Quota, Settings, UsageSummary } from "./types";
+import type { AppState, Generation, GeneratePayload, GenerationProgress, Provider, Quota, Settings, UsageSummary } from "./types";
 
 export class ApiError extends Error {
   hint: string;
   status: number;
-  constructor(message: string, hint: string, status: number) {
+  generation?: Generation;
+  constructor(message: string, hint: string, status: number, generation?: Generation) {
     super(message);
     this.name = "ApiError";
     this.hint = hint;
     this.status = status;
+    this.generation = generation;
   }
 }
 
@@ -27,6 +29,55 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(message, hint, res.status);
   }
   return data as T;
+}
+
+type GenerationResult = {
+  type: "result";
+  status: number;
+  generation?: Generation;
+  error?: { message: string; hint?: string };
+};
+
+async function generate(payload: GeneratePayload, onProgress: (event: GenerationProgress) => void): Promise<Generation> {
+  const res = await fetch("/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
+    body: JSON.stringify(payload)
+  });
+  // Validation errors and responses from an older local server are JSON.
+  if (!res.headers.get("content-type")?.includes("application/x-ndjson") || !res.body) {
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.generation) return data.generation;
+    throw new ApiError(data?.error?.message || "生成请求失败（HTTP " + res.status + "）", data?.error?.hint || "", res.status, data?.generation);
+  }
+
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      pending += value;
+      let newline = pending.indexOf("\n");
+      while (newline !== -1) {
+        const line = pending.slice(0, newline);
+        pending = pending.slice(newline + 1);
+        newline = pending.indexOf("\n");
+        if (!line.trim()) continue;
+        const event: GenerationProgress | GenerationResult = JSON.parse(line);
+        if (event.type === "result") {
+          if (event.error) throw new ApiError(event.error.message, event.error.hint || "", event.status, event.generation);
+          if (event.generation) return event.generation;
+          break;
+        }
+        onProgress(event);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  throw new ApiError("生成连接已断开", "若上游已经完成，可在历史记录中查看结果。", 0);
 }
 
 export const api = {
@@ -53,8 +104,7 @@ export const api = {
 
   usage: (providerId: string) => request<UsageSummary>("/api/usage?providerId=" + encodeURIComponent(providerId)),
 
-  generate: (payload: GeneratePayload) =>
-    request<{ generation: Generation }>("/api/generate", { method: "POST", body: JSON.stringify(payload) }),
+  generate,
 
   generations: (limit: number) => request<{ generations: Generation[] }>("/api/generations?limit=" + limit),
 

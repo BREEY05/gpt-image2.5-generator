@@ -209,7 +209,7 @@ function serveStatic(res, pathname) {
   return res.end("前端还没有构建：请在项目目录执行 pnpm build（开发模式用 pnpm dev）");
 }
 
-async function handleGenerate(req, res) {
+async function handleGenerate(req, res, stream) {
   const body = (await readBody(req)) || {};
   const row = getProviderRow(body.providerId);
   if (!row) return json(res, 404, { error: { message: "Provider 不存在，请先在左侧添加一个" } });
@@ -324,13 +324,39 @@ async function handleGenerate(req, res) {
     }
   }
 
+  if (stream) {
+    res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store" });
+    res.flushHeaders();
+  }
+  function emit(event) {
+    if (stream && !res.destroyed) res.write(JSON.stringify(event) + "\n");
+  }
+  function finish(status, result) {
+    if (!stream) return json(res, status, result);
+    emit({ type: "result", status, ...result });
+    res.end();
+  }
+
+  // Only opt in automatically for single raster images on the official API.
+  // Relays can opt in through the existing advanced parameters.
+  const upstreamFields = { ...fields };
+  if (stream && upstreamFields.stream == null && /^https:\/\/api\.openai\.com\/v1\/?$/i.test(provider.baseUrl)
+    && /^gpt-image-(?:2(?:-|$)|2\.[56]-(?:sunburst|flare)(?:-|$))/i.test(upstreamFields.model)
+    && upstreamFields.n === 1 && ["png", "jpeg", "webp"].includes(upstreamFields.output_format)) {
+    upstreamFields.stream = true;
+    upstreamFields.partial_images ??= 2;
+  }
+  const onPreview = (event) => emit({ type: "preview", ...event });
+  emit({ type: "stage", stage: "queued" });
   try {
     const out = await withLimit(limit, function () {
-      return retry(function () {
-        if (mode === "edit") return editImages(provider, apiKey, fields, imageList, maskBuf, maskMime, markupBuf, markupMime);
-        return generateImages(provider, apiKey, fields);
+      return retry(function (attempt) {
+        emit({ type: "stage", stage: "upstream", attempt: attempt + 1 });
+        if (mode === "edit") return editImages(provider, apiKey, upstreamFields, imageList, maskBuf, maskMime, markupBuf, markupMime, undefined, onPreview);
+        return generateImages(provider, apiKey, upstreamFields, undefined, onPreview);
       }, 3);
     });
+    emit({ type: "stage", stage: "saving" });
     const saved = saveImages(out.images, format);
     const files = saved.files;
     const actualFormats = Array.from(new Set(saved.actual));
@@ -358,7 +384,7 @@ async function handleGenerate(req, res) {
       createdAt: Date.now()
     };
     insertGeneration(record);
-    return json(res, 200, { generation: record });
+    return finish(200, { generation: record });
   } catch (e) {
     const err = e instanceof ApiError ? e : new ApiError(e && e.message ? e.message : String(e));
     const record = {
@@ -380,7 +406,7 @@ async function handleGenerate(req, res) {
       createdAt: Date.now()
     };
     insertGeneration(record);
-    return json(res, err.status || 502, {
+    return finish(err.status || 502, {
       error: { message: err.message, hint: err.hint },
       generation: record
     });
@@ -492,7 +518,7 @@ async function handleApi(req, res, url, pathname) {
   }
 
   if (resource === "generate" && method === "POST") {
-    return handleGenerate(req, res);
+    return handleGenerate(req, res, (req.headers.accept || "").includes("application/x-ndjson"));
   }
 
   if (resource === "generations") {

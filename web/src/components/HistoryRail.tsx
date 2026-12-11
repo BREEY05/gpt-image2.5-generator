@@ -50,7 +50,7 @@ export default function HistoryRail(props: {
                 {gen.status === "error" ? (
                   <TriangleAlert className="h-4 w-4 text-danger/80" />
                 ) : thumb ? (
-                  <img src={thumb} alt="" className="h-full w-full object-cover" loading="lazy" />
+                  <img src={thumb} draggable onDragStart={(e) => { e.dataTransfer.setData("application/x-studio-image", thumb); e.dataTransfer.effectAllowed = "copy"; }} alt="" className="h-full w-full object-cover" loading="lazy" />
                 ) : (
                   <ToggleLeft className="h-4 w-4 text-faint" />
                 )}
