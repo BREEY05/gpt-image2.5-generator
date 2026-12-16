@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Clock, Copy, Cpu, Download, Image as ImageIcon, Quote, Sparkles, X } from "lucide-react";
+import { useLayoutEffect, useEffect, useRef, useState } from "react";
+import { ArrowDown, Trash2, AlertTriangle, Check, Clock, Copy, Cpu, Download, Image as ImageIcon, Quote, Sparkles, X } from "lucide-react";
 import type { Generation, GenerationProgress } from "../types";
 import { formatMs, formatTime, formatTokens, formatUsd } from "../types";
 import { cn } from "../ui";
@@ -155,7 +155,7 @@ function ProgressCard({ stage, preview, elapsed }: ActiveProgress) {
   );
 }
 
-function Turn(props: { gen: Generation; open: (url: string, prompt: string) => void; onReference: (url: string) => void }) {
+function Turn(props: { onDelete: () => void; gen: Generation; open: (url: string, prompt: string) => void; onReference: (url: string) => void }) {
   const gen = props.gen;
   return (
     <article id={"message-" + gen.id} className="scroll-mt-3 px-4 py-5">
@@ -188,6 +188,7 @@ function Turn(props: { gen: Generation; open: (url: string, prompt: string) => v
               </div>
             ) : null}
 
+            <button className="float-right p-2 text-faint hover:text-danger" title="删除消息" onClick={props.onDelete}><Trash2 size={14}/></button>
             {gen.status !== "error" || gen.files.length ? <Meta gen={gen} /> : null}
             <div className="mt-1 text-[10px] text-faint">{formatTime(gen.createdAt)} · {gen.params.model}</div>
           </div>
@@ -199,32 +200,32 @@ function Turn(props: { gen: Generation; open: (url: string, prompt: string) => v
 
 export default function Results(props: {
   generations: Generation[];
-  focusId: string | null;
+  onDelete: (gen: Generation) => void;
   progress: ActiveProgress | null;
   pendingPrompt: string;
   onReference: (url: string) => void;
 }) {
   const [lightbox, setLightbox] = useState<{ url: string; prompt: string } | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
-  const previousNewest = useRef<string | null>(null);
+  const follow = useRef(true);
+  const [away, setAway] = useState(false);
   const ordered = [...props.generations].reverse();
-  const showPending = Boolean(props.pendingPrompt) && !props.generations.some(
-    (gen) => gen.status === "ok" && gen.prompt === props.pendingPrompt
-  );
-
-  useEffect(() => {
-    if (props.focusId) document.getElementById("message-" + props.focusId)?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [props.focusId]);
-
-  useEffect(() => {
-    const newest = props.generations[0]?.id ?? null;
-    if (newest && newest !== previousNewest.current) {
-      previousNewest.current = newest;
-      requestAnimationFrame(() => {
-        if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
-      });
-    }
-  }, [props.generations]);
+  function bottom() {
+    const feed = feedRef.current;
+    if (feed) feed.scrollTop = feed.scrollHeight;
+    follow.current = true;
+    setAway(false);
+  }
+  useLayoutEffect(() => {
+    if (props.pendingPrompt || follow.current) bottom();
+  }, [props.pendingPrompt, props.generations]);
+  useLayoutEffect(() => {
+    const feed = feedRef.current!;
+    const observer = new ResizeObserver(() => { if (follow.current) bottom(); });
+    observer.observe(feed);
+    observer.observe(feed.firstElementChild!);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -236,45 +237,27 @@ export default function Results(props: {
   }, [lightbox]);
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-app">
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4 text-[12px] text-dim">
-        <Sparkles className="h-3.5 w-3.5 text-accent" />
-        <span className="text-soft">对话</span>
-        {props.generations.length > 0 ? <span className="text-faint">{props.generations.length} 轮</span> : null}
-      </div>
-
-      {props.progress ? <ProgressCard {...props.progress} /> : null}
-
-      <div ref={feedRef} className="min-h-0 flex-1 overflow-y-auto">
-        {!ordered.length && !props.progress ? (
-          <div className="flex min-h-full items-center justify-center p-8">
-            <div className="max-w-[340px] text-center">
-              <ImageIcon className="mx-auto mb-4 h-9 w-9 text-faint" />
-              <h2 className="text-[14px] font-medium text-soft">开始一段新对话</h2>
-              <p className="mt-1.5 text-[12px] leading-relaxed text-faint">在下方描述你想要的画面，调好参数后点「生成图片」。生成结果会以对话形式出现在这里。</p>
+    <section className="relative min-h-0 flex-1">
+      <div ref={feedRef} className="h-full overflow-y-auto overscroll-contain" onScroll={({currentTarget: el}) => {
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        setAway(!follow.current);
+      }}>
+        <div className="min-h-full pb-4">
+          {!ordered.length && !props.progress && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+              <ImageIcon className="mb-4 text-accent" size={32}/>
+              <h2 className="text-2xl font-medium text-ink">今天想画点什么？</h2>
             </div>
-          </div>
-        ) : null}
-
-        {showPending ? (
-          <div className="px-4 py-5">
-            <div className="mx-auto w-full max-w-[768px]">
-              <UserBubble text={props.pendingPrompt} />
-              <div className="mt-3 flex gap-2.5">
-                <Avatar />
-                <div className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-[12px] text-dim">
-                  <TypingDots />正在生成
-                </div>
-              </div>
-            </div>
-          </div>
-        ) : null}
-
-        {ordered.map((gen) => (
-          <Turn key={gen.id} gen={gen} open={(url, prompt) => setLightbox({ url, prompt })} onReference={props.onReference} />
-        ))}
+          )}
+          {ordered.map(gen => <Turn key={gen.id} gen={gen} onDelete={() => props.onDelete(gen)}
+            open={(url, prompt) => setLightbox({ url, prompt })} onReference={props.onReference} />)}
+          {props.progress && <>
+            <div className="mx-auto max-w-[800px] px-4 pt-5"><UserBubble text={props.pendingPrompt}/></div>
+            <ProgressCard {...props.progress} />
+          </>}
+        </div>
       </div>
-
+      {away && <button title="回到最新消息" onClick={bottom} className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-line2 bg-elevated p-2 text-ink shadow-lg"><ArrowDown size={17}/></button>}
       {lightbox ? (
         <div className="fixed inset-0 z-[70] flex flex-col bg-black/85 p-6" onClick={() => setLightbox(null)}>
           <div className="mb-3 flex items-center justify-between text-muted">

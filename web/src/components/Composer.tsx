@@ -104,6 +104,11 @@ export default function Composer(props: {
   const [submitting, setSubmitting] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  useEffect(() => {
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") setShowSettings(false); };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, []);
   const imageInput = useRef<HTMLInputElement | null>(null);
   const maskInput = useRef<HTMLInputElement | null>(null);
   const markupInput = useRef<HTMLInputElement | null>(null);
@@ -281,7 +286,9 @@ export default function Composer(props: {
       ...(format === "gif" ? { frame_count: frameCount, frame_duration_ms: frameDuration } : {}),
       ...(extra ? { extra } : {})
     };
+    setShowSettings(false);
     setSubmitting(true);
+    setPrompt("");
     try {
       const success = await props.onGenerate({
         prompt: prompt.trim(),
@@ -291,8 +298,8 @@ export default function Composer(props: {
         mask: mode === "edit" && mask && !markup ? mask : undefined,
         markup: mode === "edit" && markup && !mask ? markup : undefined
       });
+      if (!success) setPrompt(next => next || prompt);
       if (success) {
-        setPrompt("");
         setImages([]);
         setMask(null);
         setMarkup(null);
@@ -315,24 +322,24 @@ export default function Composer(props: {
       onDragOver={(e) => { if (Array.from(e.dataTransfer.types).some((type) => type === "Files" || type === "application/x-studio-image")) { e.preventDefault(); setDragging(true); } }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
       onDrop={(e) => { e.preventDefault(); setDragging(false); const custom = e.dataTransfer.getData("application/x-studio-image"); if (custom) void addReferenceUrl(custom); else if (e.dataTransfer.files.length) void addImages(e.dataTransfer.files); }}
-      className={cn("relative flex max-h-[46vh] min-h-0 w-full shrink-0 flex-col bg-app", dragging && "ring-2 ring-inset ring-violet-500/60")}
+      className={cn("relative mx-auto mb-3 flex max-h-[46dvh] min-h-0 w-[calc(100%-24px)] max-w-[768px] shrink-0 flex-col rounded-3xl border border-line2 bg-panel shadow-sm focus-within:border-line-strong", dragging && "ring-2 ring-inset ring-violet-500/60")}
     >
-      <div className="mx-auto min-h-0 w-full max-w-[768px] flex-1 space-y-2 overflow-y-auto px-3 pb-2 pt-3">
+      <div className="mx-auto min-h-0 w-full max-w-[768px] space-y-2 overflow-y-auto px-4 pt-3">
         <div>
-          <TextArea
+          <textarea autoFocus aria-label="图片提示词"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              if (!e.nativeEvent.isComposing && e.keyCode !== 229 && !e.shiftKey && e.key === "Enter") {
                 e.preventDefault();
                 submit();
               }
             }}
-            rows={3}
+            rows={1}
             placeholder="描述你想要的画面…… 例如：一只橘猫坐在窗台上看雨，柔和自然光，胶片质感，浅景深"
-            className="min-h-[76px]"
+            className="block w-full resize-none bg-transparent text-[15px] leading-6 text-ink outline-none [field-sizing:content] min-h-9 max-h-[18dvh]"
           />
-          <div className="mt-1.5 flex items-center justify-between">
+          <div className="mt-1.5 hidden items-center justify-between sm:flex">
             <div className="flex flex-wrap gap-1">
               {TEMPLATES.map((t) => (
                 <button
@@ -344,7 +351,7 @@ export default function Composer(props: {
                 </button>
               ))}
             </div>
-            <span className="text-[10.5px] text-faint">{prompt.length} 字 · Ctrl+Enter</span>
+            <span className="text-[10.5px] text-faint">{prompt.length} 字 · Shift+Enter 换行</span>
           </div>
         </div>
 
@@ -498,6 +505,7 @@ export default function Composer(props: {
 
       </div>
 
+      {showSettings && <button className="fixed inset-0 z-20" aria-label="收起参数" onClick={() => setShowSettings(false)} />}
       {showSettings ? (
         <div className="absolute bottom-[56px] left-0 right-0 z-30 px-3">
           <div className="mx-auto max-h-[54vh] w-full max-w-[768px] overflow-y-auto rounded-2xl border border-line-strong bg-elevated p-3 shadow-2xl shadow-black/60">
@@ -720,7 +728,7 @@ export default function Composer(props: {
         </div>
       ) : null}
 
-      <div className="shrink-0 border-t border-line bg-panel/60 px-3 py-2">
+      <div className="shrink-0 px-2 py-2 sm:px-3">
         <div className="mx-auto flex w-full max-w-[768px] items-center gap-1.5">
           <div className="flex shrink-0 rounded-lg border border-line2 bg-surface p-0.5">
             <button
@@ -746,7 +754,7 @@ export default function Composer(props: {
           </div>
           <button
             type="button"
-            onClick={() => setShowSettings((v) => !v)}
+            title="生成参数" onClick={() => setShowSettings((v) => !v)}
             className={cn(
               "flex min-w-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition",
               showSettings ? "border-violet-500/50 bg-violet-500/10 text-accent" : "border-line2 text-dim hover:border-line-strong hover:text-soft"
@@ -762,19 +770,19 @@ export default function Composer(props: {
           ) : null}
           <button
             type="button"
-            onClick={submit}
+            aria-label="发送" onClick={submit}
             disabled={!canGenerate}
             className="ml-auto flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-violet-500 px-3.5 text-[12.5px] font-medium text-white shadow-[0_8px_20px_-10px_rgba(139,92,246,0.95)] transition hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
           {props.busy ? (
             <>
               <Zap className="h-4 w-4 animate-pulse" />
-              生成中 {(props.elapsed / 1000).toFixed(1)}s
+              <span className="hidden sm:inline">生成中</span>
             </>
           ) : (
             <>
               <Wand2 className="h-4 w-4" />
-              {mode === "edit" ? "开始编辑" : "生成图片"}
+              <span className="hidden sm:inline">发送</span>
             </>
           )}
           </button>

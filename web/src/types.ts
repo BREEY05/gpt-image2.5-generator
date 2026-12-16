@@ -49,6 +49,7 @@ export type Params = {
 export type Tokens = { inputTokens: number; outputTokens: number; totalTokens: number };
 
 export type Generation = {
+  chatId: string;
   id: string;
   providerId: string;
   providerName: string;
@@ -121,6 +122,7 @@ export type GenerationProgress =
   | { type: "preview"; src: string };
 
 export type GeneratePayload = {
+  chatId?: string;
   providerId: string;
   prompt: string;
   mode: "generate" | "edit";

@@ -216,6 +216,7 @@ async function handleGenerate(req, res, stream) {
   const apiKey = decryptKey(row.key_cipher);
   if (!apiKey) return json(res, 400, { error: { message: "这个 Provider 还没有填写 API Key" } });
 
+  const chatId = typeof body.chatId === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(body.chatId) ? body.chatId : crypto.randomUUID();
   const params = body.params && typeof body.params === "object" ? body.params : {};
   const model = String(params.model || row.model || PRESET_MODELS[0].id);
   const prompt = String(body.prompt || "").trim();
@@ -366,6 +367,7 @@ async function handleGenerate(req, res, stream) {
     const tokens = normalizeUsage(out.usage);
     const record = {
       id: crypto.randomUUID(),
+      chatId,
       providerId: row.id,
       providerName: row.name,
       mode: mode,
@@ -395,6 +397,7 @@ async function handleGenerate(req, res, stream) {
     }
     const record = {
       id: crypto.randomUUID(),
+      chatId,
       providerId: row.id,
       providerName: row.name,
       mode: mode,

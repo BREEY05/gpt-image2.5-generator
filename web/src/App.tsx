@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, Moon, Settings as SettingsIcon, Sparkles, Sun, Zap } from "lucide-react";
+import { PanelLeft, SquarePen, FolderOpen, Moon, Settings as SettingsIcon, Sparkles, Sun, Zap } from "lucide-react";
 import { api, ApiError } from "./api";
 import { applyTheme, loadTheme, resolveTheme, saveTheme } from "./theme";
 import type { ThemeMode } from "./theme";
-import { capsForModel } from "./types";
+
 import type { AppState, Generation, GeneratePayload, GenerationProgress, Provider, Quota, UsageSummary } from "./types";
-import { Button, IconButton, StatusDot, Toast } from "./ui";
+import { IconButton, Toast } from "./ui";
 import type { ToastState } from "./ui";
 import ProviderRail from "./components/ProviderRail";
 import Composer, { type ComposerHandle } from "./components/Composer";
@@ -22,7 +22,17 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [providerId, setProviderId] = useState("");
   const [history, setHistory] = useState<Generation[]>([]);
-  const [current, setCurrent] = useState<Generation | null>(null);
+  const [chat, setChat] = useState(() => sessionStorage.getItem("studio-chat") || crypto.randomUUID());
+  const [running, setRunning] = useState("");
+  const [panel, setPanel] = useState<"history" | "api" | null>(() => window.innerWidth >= 768 ? "history" : null);
+  const [stats, setStats] = useState(false);
+  const turns = useMemo(() => history.filter(g => g.chatId === chat), [history, chat]);
+  const current = turns[0] || null;
+  function openChat(id: string) {
+    sessionStorage.setItem("studio-chat", id);
+    setChat(id);
+    if (window.innerWidth < 768) setPanel(null);
+  }
   const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [stage, setStage] = useState<Extract<GenerationProgress, { type: "stage" }> | null>(null);
@@ -36,7 +46,6 @@ export default function App() {
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const composerRef = useRef<ComposerHandle | null>(null);
-  const [focusId, setFocusId] = useState<string | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState("");
   const startedRef = useRef(0);
 
@@ -92,7 +101,7 @@ export default function App() {
   }, [providerId, loadUsage]);
 
   const refresh = useCallback(async () => {
-    const [next, hist] = await Promise.all([api.state(), api.generations(40)]);
+    const [next, hist] = await Promise.all([api.state(), api.generations(200)]);
     setState(next);
     setHistory(hist.generations);
     setProviderId((prev) => {
@@ -124,28 +133,28 @@ export default function App() {
     async (payload: Omit<GeneratePayload, "providerId">) => {
       if (!provider) return false;
       setPendingPrompt(payload.prompt);
-      setFocusId(null);
+      sessionStorage.setItem("studio-chat", chat);
+      setRunning(chat);
       setStage(null);
       setPreview("");
       setBusy(true);
       try {
-        const generation = await api.generate({ ...payload, providerId: provider.id }, (event) => {
+        const generation = await api.generate({ ...payload, chatId: chat, providerId: provider.id }, (event) => {
           if (event.type === "stage") setStage(event);
           else if (event.type === "preview") setPreview(event.src);
         });
-        setCurrent(generation);
-        setHistory((prev) => [generation, ...prev.filter((item) => item.id !== generation.id)].slice(0, 40));
+        setHistory((prev) => [generation, ...prev.filter((item) => item.id !== generation.id)]);
         loadUsage(provider.id, true, false);
         setPendingPrompt("");
         return true;
       } catch (e) {
         const err = e instanceof ApiError ? e : new ApiError(e instanceof Error ? e.message : String(e), "", 0);
         if (err.generation) {
-          setCurrent(err.generation);
+          const failed = err.generation;
+          setHistory(prev => [failed, ...prev.filter(g => g.id !== failed.id)]);
           setPendingPrompt("");
         }
         setToast({ kind: "error", message: err.message, hint: err.hint, id: Date.now() });
-        api.generations(40).then((h) => setHistory(h.generations)).catch(() => {});
         loadUsage(provider.id, false);
         return false;
       } finally {
@@ -154,13 +163,13 @@ export default function App() {
         setPreview("");
       }
     },
-    [provider, loadUsage]
+    [provider, loadUsage, chat]
   );
 
   const handleTest = useCallback(
-    async (deep: boolean) => {
-      if (!provider) return;
-      const id = provider.id;
+    async (deep: boolean, target = provider) => {
+      if (!target) return;
+      const id = target.id;
       setTestInfo((prev) => Object.assign({}, prev, { [id]: { busy: true } }));
       try {
         const res = await api.testProvider(id, deep);
@@ -196,9 +205,9 @@ export default function App() {
   );
 
   const handleDeleteGeneration = useCallback(async (gen: Generation) => {
+    if (!window.confirm("删除这条消息及其图片？")) return;
     await api.deleteGeneration(gen.id);
     setHistory((prev) => prev.filter((item) => item.id !== gen.id));
-    setCurrent((prev) => (prev && prev.id === gen.id ? null : prev));
   }, []);
 
   if (loading || !state) {
@@ -213,37 +222,38 @@ export default function App() {
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-line bg-panel/90 px-4">
-        <div className="flex items-center gap-3">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-violet-500 to-fuchsia-600 shadow-[0_6px_20px_-6px_rgba(139,92,246,0.9)]">
-            <Sparkles className="h-4 w-4 text-white" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-[14px] font-semibold tracking-tight text-ink">GPT Image Studio</h1>
-              <span className="rounded-md border border-line2 px-1.5 py-0.5 text-[10px] text-dim">
-                v{state.version}
-              </span>
-            </div>
-            <p className="text-[11px] text-faint">本地运行 · Key 加密存放 · 支持官方与第三方中转</p>
-          </div>
-        </div>
+    <div className="flex h-dvh overflow-hidden bg-app">
+      {panel && <>
+        <button aria-label="关闭侧栏" onClick={() => setPanel(null)} className="fixed inset-0 z-40 bg-black/40 md:hidden" />
+        <div className="fixed inset-y-0 left-0 z-50 flex md:static md:z-auto">
+          {panel === "history" ? <HistoryRail generations={history} active={chat} onOpen={openChat} /> : (
+        <ProviderRail
+          providers={state.providers}
+          activeId={providerId}
+          testInfo={testInfo}
+          onSelect={id => { setProviderId(id); setPanel(null); }}
+          onAdd={() => setProviderModal({ open: true, provider: null })}
+          onEdit={(p) => setProviderModal({ open: true, provider: p })}
+          onDelete={handleDeleteProvider}
+          onTest={(p) => {
+            setProviderId(p.id);
+            handleTest(false, p);
+          }}
+        />
 
-        <div className="flex items-center gap-2">
-          {provider ? (
-            <div className="hidden items-center gap-2 rounded-lg border border-line2 bg-elevated px-2.5 py-1.5 md:flex">
-              <StatusDot
-                state={testInfo[provider.id]?.busy ? "busy" : testInfo[provider.id]?.ok === false ? "error" : provider.lastTest ? (provider.lastTest.ok ? "ok" : "error") : "idle"}
-              />
-              <span className="text-[12px] text-soft">{provider.name}</span>
-              <span className="max-w-[220px] truncate font-mono text-[10.5px] text-faint">{provider.baseUrl}</span>
-            </div>
-          ) : null}
-          <Button size="sm" variant="outline" onClick={() => handleTest(false)} disabled={!provider || testInfo[provider ? provider.id : ""]?.busy}>
-            <Zap className="h-3.5 w-3.5" />
-            {testInfo[provider ? provider.id : ""]?.busy ? "测试中" : "测试连接"}
-          </Button>
+
+          )}
+        </div>
+      </>}
+      <main className="flex min-w-0 flex-1 flex-col">
+      <header className="flex h-14 shrink-0 items-center gap-1 px-2 sm:px-4">
+        <IconButton title="对话列表" onClick={() => setPanel(panel === "history" ? null : "history")}><PanelLeft size={18}/></IconButton>
+        <IconButton title="新建对话" onClick={() => openChat(crypto.randomUUID())}><SquarePen size={17}/></IconButton>
+        <h1 className="ml-2 hidden truncate text-sm font-semibold text-ink sm:block">GPT Image Studio</h1>
+        <div className="ml-auto flex min-w-0 items-center gap-0.5">
+          <button title="管理 API 提供方" className="max-w-40 truncate rounded-lg px-2 py-2 text-xs text-accent hover:bg-panel" onClick={() => setPanel(panel === "api" ? null : "api")}>{provider?.name || "配置 API"} ▾</button>
+          <button className="shrink-0 p-1 text-xs text-dim" onClick={() => setStats(!stats)}>用量</button>
+          <IconButton title="测试连接" onClick={() => handleTest(false)} disabled={!provider || testInfo[providerId]?.busy}><Zap size={16}/></IconButton>
           <IconButton
             title="打开图片目录"
             onClick={() => {
@@ -264,7 +274,7 @@ export default function App() {
         </div>
       </header>
 
-      <QuotaBar
+      {stats && <div className="shrink-0 overflow-x-auto"><div className="min-w-[960px]"><QuotaBar
         provider={provider}
         quota={quota}
         quotaLoading={quotaLoading}
@@ -273,29 +283,13 @@ export default function App() {
         onRefresh={() => {
           if (provider) loadUsage(provider.id, true, true);
         }}
-      />
+      /></div></div>}
 
-      <div className="flex min-h-0 flex-1">
-        <ProviderRail
-          providers={state.providers}
-          activeId={providerId}
-          testInfo={testInfo}
-          onSelect={setProviderId}
-          onAdd={() => setProviderModal({ open: true, provider: null })}
-          onEdit={(p) => setProviderModal({ open: true, provider: p })}
-          onDelete={handleDeleteProvider}
-          onTest={(p) => {
-            setProviderId(p.id);
-            handleTest(false);
-          }}
-        />
-
-        <main className="flex min-h-0 min-w-0 flex-1">
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            <Results generations={history} focusId={focusId} pendingPrompt={pendingPrompt}
-              progress={busy ? { stage, preview, elapsed } : null}
-              onReference={(url) => composerRef.current?.reference(url)} />
-            <Composer
+      <Results key={chat} generations={turns} onDelete={handleDeleteGeneration}
+        pendingPrompt={running === chat ? pendingPrompt : ""}
+        progress={busy && running === chat ? { stage, preview, elapsed } : null}
+        onReference={(url) => composerRef.current?.reference(url)} />
+            <Composer key={"input-" + chat}
               composerRef={composerRef}
               provider={provider}
               presets={state.presets}
@@ -306,22 +300,7 @@ export default function App() {
               onGenerate={handleGenerate}
             />
 
-              </div>
-          <HistoryRail
-            generations={history}
-            onOpen={(gen) => {
-              setCurrent(gen);
-              setFocusId(gen.id);
-              document.getElementById("message-" + gen.id)?.scrollIntoView({ block: "start" });
-            }}
-            onDelete={handleDeleteGeneration}
-            onReveal={() => {
-              api.reveal().catch(() => setToast({ kind: "error", message: "无法打开目录", id: Date.now() }));
-            }}
-          />
-        </main>
-      </div>
-
+      </main>
       <ProviderModal
         open={providerModal.open}
         provider={providerModal.provider}

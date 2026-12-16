@@ -65,6 +65,7 @@ db.exec("CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)");
 function migrate() {
   const columns = new Set(db.prepare("PRAGMA table_info(generations)").all().map(function (row) { return row.name; }));
   const additions = [
+    ["chat_id", "TEXT"],
     ["input_tokens", "INTEGER DEFAULT 0"],
     ["output_tokens", "INTEGER DEFAULT 0"],
     ["total_tokens", "INTEGER DEFAULT 0"],
@@ -167,9 +168,10 @@ export function closeDb() {
 
 export function insertGeneration(record) {
   const tokens = record.tokens || { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  db.prepare("INSERT INTO generations (id, provider_id, provider_name, mode, prompt, params, files, status, error, error_hint, latency_ms, usage, created_at, input_tokens, output_tokens, total_tokens, cost_usd, image_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+  db.prepare("INSERT INTO generations (id, chat_id, provider_id, provider_name, mode, prompt, params, files, status, error, error_hint, latency_ms, usage, created_at, input_tokens, output_tokens, total_tokens, cost_usd, image_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run(
       record.id,
+      record.chatId || record.id,
       record.providerId,
       record.providerName,
       record.mode,
@@ -201,6 +203,7 @@ function rowToGeneration(row) {
   try { usage = JSON.parse(row.usage || "null"); } catch (e) {}
   return {
     id: row.id,
+    chatId: row.chat_id || row.id,
     providerId: row.provider_id,
     providerName: row.provider_name,
     mode: row.mode,
